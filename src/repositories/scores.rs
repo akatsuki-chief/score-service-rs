@@ -297,10 +297,24 @@ pub async fn fetch_user_top_plays(
     user_id: i64,
     mode: ModdedGamemode,
 ) -> sqlx::Result<Vec<Score>> {
+    sqlx::query_as(&user_top_plays_query(mode))
+        .bind(mode.as_gamemode() as u8)
+        .bind(user_id)
+        .fetch_all(&ctx.db)
+        .await
+}
+
+/// Names the index on (userid, play_mode, completed) explicitly. Without it,
+/// MySQL may walk the `pp` index through every player's scores to satisfy the
+/// ORDER BY, which takes over a minute for a player with very many scores.
+/// Unlike `FORCE INDEX`, the optimizer hint doesn't fail the query when the
+/// index is missing or invisible; MySQL then plans it as if there were no hint.
+fn user_top_plays_query(mode: ModdedGamemode) -> String {
     let table_name = mode.scores_table();
-    let query = format!(
+    format!(
         r#"
-            SELECT s.id, s.beatmap_md5, s.userid, s.score, s.max_combo, s.full_combo, s.mods,
+            SELECT /*+ INDEX(s {table_name}_idx_userid_play_mode_completed) */
+            s.id, s.beatmap_md5, s.userid, s.score, s.max_combo, s.full_combo, s.mods,
             300_count, s.100_count, s.50_count, s.katus_count, s.gekis_count, s.misses_count,
             time, s.play_mode, s.completed, s.pp, s.checksum
             FROM {table_name} s
@@ -312,13 +326,7 @@ pub async fn fetch_user_top_plays(
             ORDER BY s.pp DESC
             LIMIT 100
         "#
-    );
-
-    sqlx::query_as(&query)
-        .bind(mode.as_gamemode() as u8)
-        .bind(user_id)
-        .fetch_all(&ctx.db)
-        .await
+    )
 }
 
 pub async fn set_to_completed(
@@ -386,4 +394,35 @@ pub async fn publish_score_event(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn top_plays_use_the_user_mode_completed_index_of_each_scores_table() {
+        let expected_indexes = [
+            (
+                ModdedGamemode::Standard,
+                "scores_idx_userid_play_mode_completed",
+            ),
+            (
+                ModdedGamemode::StandardRelax,
+                "scores_relax_idx_userid_play_mode_completed",
+            ),
+            (
+                ModdedGamemode::StandardAutopilot,
+                "scores_ap_idx_userid_play_mode_completed",
+            ),
+        ];
+
+        for (mode, index) in expected_indexes {
+            let query = user_top_plays_query(mode);
+            assert!(
+                query.contains(&format!("/*+ INDEX(s {index}) */")),
+                "{mode:?} top plays query does not use {index}:\n{query}"
+            );
+        }
+    }
 }
